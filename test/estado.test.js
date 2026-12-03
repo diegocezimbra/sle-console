@@ -183,3 +183,15 @@ test('podar nao apaga sessao dona de card em doing, mesmo sem evento ha dias', (
   e.podar({ agora, maxIdadeMs: 24 * 3600_000, cardsEmDoing: new Set() })
   assert.equal(e.snapshot().sessoes.length, 0)
 })
+
+test('remontar le o JSONL em pedacos: linha que atravessa a fronteira do chunk e UTF-8 multibyte nao quebram (CARD-1328)', () => {
+  const d = dir()
+  const a = new Estado(d)
+  for (let i = 0; i < 50; i++) {
+    a.registrar(ev({ session: `s${i % 3}`, payload: { tool: 'Edit', file: 'ação-ç.ts', pad: 'é'.repeat(300) } }))
+  }
+  const b = new Estado(d, { leituraChunkBytes: 64 })
+  assert.equal(b.sessoes.size, 3)
+  assert.equal(b.todos().length, 50)
+  assert.equal(b.todos()[0].payload.file, 'ação-ç.ts')
+})

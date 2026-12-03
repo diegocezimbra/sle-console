@@ -5,7 +5,8 @@
  * Apagar o indice e reiniciar o daemon reconstroi tudo -- e por isso que nao
  * existe banco: seria uma segunda fonte para dessincronizar.
  */
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, closeSync, mkdirSync, openSync, readSync } from 'node:fs'
+import { StringDecoder } from 'node:string_decoder'
 import { join } from 'node:path'
 
 import { sessaoProtegida } from './estadoPublico.js'
@@ -17,12 +18,15 @@ export class Estado {
 
   #maxIdadeSessaoMs
 
-  constructor(dir, { janela = 200, ttlMs = 15 * 60000, maxIdadeSessaoMs = 24 * 3600_000 } = {}) {
+  #chunk
+
+  constructor(dir, { janela = 200, ttlMs = 15 * 60000, maxIdadeSessaoMs = 24 * 3600_000, leituraChunkBytes = 1 << 20 } = {}) {
     mkdirSync(dir, { recursive: true })
     this.arquivo = join(dir, 'events.jsonl')
     this.#janela = janela
     this.#ttlMs = ttlMs
     this.#maxIdadeSessaoMs = maxIdadeSessaoMs
+    this.#chunk = leituraChunkBytes
     this.sessoes = new Map()
     this.fluxo = []
     this.grafo = []
@@ -60,20 +64,45 @@ export class Estado {
 
   /** Todos os eventos do disco -- as metricas olham a historia, nao a janela. */
   todos() {
+    const saida = []
+    for (const linha of this.#linhas()) {
+      try {
+        saida.push(JSON.parse(linha))
+      } catch {
+        // linha ruim (ex.: truncada com o disco cheio) nao cega as metricas
+      }
+    }
+    return saida
+  }
+
+  /**
+   * Linhas nao vazias do JSONL, lidas em pedacos (CARD-1328): o arquivo chega
+   * a centenas de MB e `readFileSync(...).split('\n')` estourava o heap do
+   * daemon (crash-loop SIGABRT sob MemoryMax=512M). Aqui o pico e o chunk
+   * mais a maior linha, nao o arquivo inteiro.
+   */
+  *#linhas() {
+    let fd
     try {
-      return readFileSync(this.arquivo, 'utf8')
-        .split('\n')
-        .filter(Boolean)
-        .map((l) => {
-          try {
-            return JSON.parse(l)
-          } catch {
-            return null
-          }
-        })
-        .filter(Boolean)
+      fd = openSync(this.arquivo, 'r')
     } catch {
-      return []
+      return // primeiro boot: nao ha o que ler
+    }
+    try {
+      const buf = Buffer.allocUnsafe(this.#chunk)
+      const decoder = new StringDecoder('utf8')
+      let resto = ''
+      for (;;) {
+        const n = readSync(fd, buf, 0, buf.length, null)
+        if (n === 0) break
+        const partes = (resto + decoder.write(buf.subarray(0, n))).split('\n')
+        resto = partes.pop()
+        for (const l of partes) if (l.trim()) yield l
+      }
+      resto += decoder.end()
+      if (resto.trim()) yield resto
+    } finally {
+      closeSync(fd)
     }
   }
 
@@ -144,14 +173,7 @@ export class Estado {
   }
 
   #remontar() {
-    let bruto
-    try {
-      bruto = readFileSync(this.arquivo, 'utf8')
-    } catch {
-      return // primeiro boot: nao ha o que remontar
-    }
-    for (const linha of bruto.split('\n')) {
-      if (!linha.trim()) continue
+    for (const linha of this.#linhas()) {
       try {
         this.#aplicar(JSON.parse(linha))
       } catch {
